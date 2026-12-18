@@ -58,6 +58,7 @@ public class BetaflightSerialPlugin extends Plugin {
     private static final String ACTION_USB_PERMISSION = "com.betaflight.USB_PERMISSION";
     private static final int WRITE_WAIT_MILLIS = 2000;
     private static final int READ_WAIT_MILLIS = 2000;
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
     private static final String DEFAULT_LINK = "main";
 
     /** One link's open USB device, serial port and reader. */
@@ -621,15 +622,13 @@ public class BetaflightSerialPlugin extends Plugin {
      * Convert byte array to hex string
      * Example: [0x24, 0x58, 0x00, 0x00, 0xfb] -> "24580000fb"
      */
-    private String byteArrayToHexString(byte[] bytes) {
-        StringBuilder hexString = new StringBuilder();
-        for (byte b : bytes) {
-            String hex = Integer.toHexString(0xFF & b);
-            if (hex.length() == 1) {
-                hexString.append('0');
-            }
-            hexString.append(hex);
+    static String byteArrayToHexString(byte[] bytes) {
+        char[] hexChars = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int value = bytes[i] & 0xFF;
+            hexChars[i * 2] = HEX_CHARS[value >>> 4];
+            hexChars[i * 2 + 1] = HEX_CHARS[value & 0x0F];
         }
-        return hexString.toString();
+        return new String(hexChars);
     }
 }
