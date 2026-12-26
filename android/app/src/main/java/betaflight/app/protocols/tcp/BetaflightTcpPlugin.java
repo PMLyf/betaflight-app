@@ -742,8 +742,15 @@ public class BetaflightTcpPlugin extends Plugin {
             if (expectedOutput == null || conn.output != expectedOutput) {
                 return false;
             }
-            // A local close clears readerRunning first and needs no event.
-            if (!destroyed && conn.readerRunning) {
+            // A local disconnect admits DISCONNECTING and clears readerRunning; keep it quiet.
+            boolean shouldNotify;
+            synchronized (conn.admissionLock) {
+                shouldNotify = !destroyed
+                        && conn.readerRunning
+                        && !conn.disconnectInProgress
+                        && conn.state.get() == ConnectionState.CONNECTED;
+            }
+            if (shouldNotify) {
                 teardownLocked(
                         conn,
                         "dataReceivedError",

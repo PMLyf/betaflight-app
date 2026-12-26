@@ -638,6 +638,7 @@ public class BetaflightTcpPluginTest {
         List<String> emitted = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch inFlightEmitEntered = new CountDownLatch(1);
         CountDownLatch releaseInFlightEmit = new CountDownLatch(1);
+        AtomicBoolean inFlightEmitReleased = new AtomicBoolean(false);
 
         BetaflightTcpPlugin plugin = new BetaflightTcpPlugin(
                 () -> created.getAndIncrement() == 0 ? socketA : socketB) {
@@ -651,7 +652,7 @@ public class BetaflightTcpPluginTest {
                 if ("in-flight-A".equals(detailValue)) {
                     inFlightEmitEntered.countDown();
                     try {
-                        releaseInFlightEmit.await(2, TimeUnit.SECONDS);
+                        inFlightEmitReleased.set(releaseInFlightEmit.await(2, TimeUnit.SECONDS));
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -668,21 +669,45 @@ public class BetaflightTcpPluginTest {
         InputStream inputA = conn.input;
         assertNotNull(inputA);
 
+        AtomicReference<Thread> disconnectThread = new AtomicReference<>();
         ExecutorService staleReader = Executors.newSingleThreadExecutor();
-        ExecutorService disconnectWorker = Executors.newSingleThreadExecutor();
+        ExecutorService disconnectWorker = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "test-disconnect-worker");
+            disconnectThread.set(t);
+            return t;
+        });
         try {
             // Prove disconnect waits for an in-flight emit under admissionLock before clearing conn.input.
             Future<Boolean> inFlightFuture = staleReader.submit(
                     () -> plugin.deliverDataReceived(conn, inputA, "in-flight-A"));
             assertTrue(inFlightEmitEntered.await(2, TimeUnit.SECONDS));
 
-            assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
-                    plugin.admitDisconnect(conn, null));
-            Future<?> disconnectFuture = disconnectWorker.submit(() -> plugin.runDisconnectCleanup(conn));
+            Future<BetaflightTcpPlugin.DisconnectAdmission> disconnectFuture = disconnectWorker.submit(() -> {
+                BetaflightTcpPlugin.DisconnectAdmission admission = plugin.admitDisconnect(conn, null);
+                plugin.runDisconnectCleanup(conn);
+                return admission;
+            });
+
+            // Wait until disconnect blocks on admissionLock held by the in-flight emit.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (System.nanoTime() < deadline) {
+                Thread worker = disconnectThread.get();
+                if (worker != null && worker.getState() == Thread.State.BLOCKED) {
+                    break;
+                }
+                Thread.yield();
+            }
+            assertNotNull(disconnectThread.get());
+            assertEquals("Disconnect must block on admissionLock while emit is in flight",
+                    Thread.State.BLOCKED, disconnectThread.get().getState());
+
             releaseInFlightEmit.countDown();
 
             assertTrue(inFlightFuture.get(2, TimeUnit.SECONDS));
-            disconnectFuture.get(2, TimeUnit.SECONDS);
+            assertTrue("In-flight emit must be released by test signal, not timeout",
+                    inFlightEmitReleased.get());
+            assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
+                    disconnectFuture.get(2, TimeUnit.SECONDS));
             assertNull("Disconnect must clear conn.input under admissionLock", conn.input);
 
             // Open replacement connection B on the same link.
@@ -743,7 +768,23 @@ public class BetaflightTcpPluginTest {
         assertFalse(plugin.notifyDisconnectFromPeer(conn, activeInput));
         assertEquals(1, emitted.size());
 
-        // Case 2: Local disconnect already cleared readerRunning; send failure must stay quiet.
+        // Case 2: Local disconnect admitted before cleanup clears readerRunning; must stay quiet.
+        BlockingSocket admittedSocket = new BlockingSocket(false);
+        OutputStream admittedOutput = new ByteArrayOutputStream();
+        conn.socket = admittedSocket;
+        conn.output = admittedOutput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+        assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
+                plugin.admitDisconnect(conn, null));
+
+        assertTrue(plugin.handleSendError(conn, admittedOutput, new SocketException("Socket closed")));
+        assertTrue(admittedSocket.isClosed());
+        assertEquals("Send failure after disconnect admission must not emit dataReceivedError",
+                1, emitted.size());
+        plugin.runDisconnectCleanup(conn);
+
+        // Case 3: Local disconnect already cleared readerRunning; send failure must stay quiet.
         BlockingSocket closingSocket = new BlockingSocket(false);
         OutputStream closingOutput = new ByteArrayOutputStream();
         conn.socket = closingSocket;
@@ -755,7 +796,7 @@ public class BetaflightTcpPluginTest {
         assertTrue(closingSocket.isClosed());
         assertEquals("Local close must not emit dataReceivedError", 1, emitted.size());
 
-        // Case 3: Stale output from an older connection must be ignored.
+        // Case 4: Stale output from an older connection must be ignored.
         BlockingSocket replacementSocket = new BlockingSocket(false);
         OutputStream replacementOutput = new ByteArrayOutputStream();
         conn.socket = replacementSocket;
