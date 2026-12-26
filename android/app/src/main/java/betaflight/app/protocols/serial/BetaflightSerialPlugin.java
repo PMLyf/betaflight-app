@@ -25,8 +25,9 @@ import com.hoho.android.usbserial.util.SerialInputOutputManager;
 
 import org.json.JSONException;
 
+import betaflight.app.HexEncoder;
+
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -59,8 +60,6 @@ public class BetaflightSerialPlugin extends Plugin {
     private static final String ACTION_USB_PERMISSION = "com.betaflight.USB_PERMISSION";
     private static final int WRITE_WAIT_MILLIS = 2000;
     private static final int READ_WAIT_MILLIS = 2000;
-    private static final byte[] HEX_ASCII_BYTES =
-        "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
     private static final String DEFAULT_LINK = "main";
 
     /** One link's open USB device, serial port and reader. */
@@ -396,7 +395,7 @@ public class BetaflightSerialPlugin extends Plugin {
 
             String hexData = "";
             if (numBytes > 0) {
-                hexData = byteArrayToHexString(buffer, numBytes);
+                hexData = HexEncoder.encode(buffer, numBytes);
             }
 
             JSObject result = new JSObject();
@@ -419,7 +418,7 @@ public class BetaflightSerialPlugin extends Plugin {
             @Override
             public void onNewData(byte[] data) {
                 // Convert received data to hex string and notify listeners
-                String hexData = byteArrayToHexString(data);
+                String hexData = HexEncoder.encode(data);
 
                 JSObject eventData = new JSObject();
                 eventData.put("link", conn.link);
@@ -616,30 +615,5 @@ public class BetaflightSerialPlugin extends Plugin {
                     + Character.digit(hexString.charAt(i + 1), 16));
         }
         return data;
-    }
-
-    /**
-     * Convert byte array to hex string
-     * Example: [0x24, 0x58, 0x00, 0x00, 0xfb] -> "24580000fb"
-     */
-    static String byteArrayToHexString(byte[] bytes) {
-        return byteArrayToHexString(bytes, bytes.length);
-    }
-
-    static String byteArrayToHexString(byte[] bytes, int length) {
-        if (length < 0 || length > bytes.length) {
-            throw new IllegalArgumentException(
-                "Invalid length " + length + " for array of length " + bytes.length);
-        }
-        if (length == 0) {
-            return "";
-        }
-        byte[] hexBytes = new byte[length * 2];
-        for (int i = 0; i < length; i++) {
-            int value = bytes[i] & 0xFF;
-            hexBytes[i * 2] = HEX_ASCII_BYTES[value >>> 4];
-            hexBytes[i * 2 + 1] = HEX_ASCII_BYTES[value & 0x0F];
-        }
-        return new String(hexBytes, StandardCharsets.US_ASCII);
     }
 }
