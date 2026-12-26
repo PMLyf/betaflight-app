@@ -62,8 +62,8 @@ public class BetaflightTcpPlugin extends Plugin {
         ERROR
     }
 
-    /** Settlement callback for a single connect attempt (invoked at most once). */
-    interface ConnectSettlement {
+    /** Settlement callback for a connect or disconnect call (invoked at most once). */
+    interface CallSettlement {
         void onResolved();
         void onRejected(String message);
     }
@@ -73,10 +73,10 @@ public class BetaflightTcpPlugin extends Plugin {
      * workers cannot overwrite, reset, or settle a replacement connection.
      */
     static final class ConnectAttempt {
-        private final ConnectSettlement settlement;
+        private final CallSettlement settlement;
         private final AtomicBoolean settled = new AtomicBoolean(false);
 
-        ConnectAttempt(ConnectSettlement settlement) {
+        ConnectAttempt(CallSettlement settlement) {
             this.settlement = settlement;
         }
 
@@ -105,12 +105,6 @@ public class BetaflightTcpPlugin extends Plugin {
         }
     }
 
-    /** Settlement callback for a disconnect call (invoked at most once after cleanup completes). */
-    interface DisconnectSettlement {
-        void onResolved();
-        void onRejected(String message);
-    }
-
     enum DisconnectAdmission {
         ALREADY_DISCONNECTED,
         JOINED_IN_FLIGHT,
@@ -128,11 +122,11 @@ public class BetaflightTcpPlugin extends Plugin {
 
         // Guarded by admissionLock.
         boolean disconnectInProgress = false;
-        final List<DisconnectSettlement> disconnectWaiters = new ArrayList<>();
+        final List<CallSettlement> disconnectWaiters = new ArrayList<>();
 
         volatile Socket socket;
-        InputStream input;
-        OutputStream output;
+        volatile InputStream input;
+        volatile OutputStream output;
         Thread readerThread;
         volatile boolean readerRunning = false;
 
@@ -192,7 +186,7 @@ public class BetaflightTcpPlugin extends Plugin {
         }
 
         final Connection conn = connectionFor(linkOf(call));
-        final ConnectAttempt attempt = beginConnect(conn, new ConnectSettlement() {
+        final ConnectAttempt attempt = beginConnect(conn, new CallSettlement() {
             @Override
             public void onResolved() {
                 JSObject result = new JSObject();
@@ -240,7 +234,7 @@ public class BetaflightTcpPlugin extends Plugin {
      * Atomically transitions a disconnected link to {@link ConnectionState#CONNECTING} and binds
      * a unique {@link ConnectAttempt} token without acquiring {@code socketLock}.
      */
-    ConnectAttempt beginConnect(Connection conn, ConnectSettlement settlement) {
+    ConnectAttempt beginConnect(Connection conn, CallSettlement settlement) {
         synchronized (conn.admissionLock) {
             if (destroyed
                     || conn.disconnectInProgress
@@ -296,14 +290,20 @@ public class BetaflightTcpPlugin extends Plugin {
                     releaseAttemptIfOwned(conn, attempt);
                     return null;
                 }
-                conn.input = pendingSocket.getInputStream();
-                conn.output = pendingSocket.getOutputStream();
+                InputStream pendingInput = pendingSocket.getInputStream();
+                OutputStream pendingOutput = pendingSocket.getOutputStream();
                 boolean transitioned;
                 synchronized (conn.admissionLock) {
                     transitioned = conn.state.compareAndSet(
                             ConnectionState.CONNECTING, ConnectionState.CONNECTED);
+                    if (transitioned) {
+                        conn.input = pendingInput;
+                        conn.output = pendingOutput;
+                    }
                 }
                 if (!transitioned) {
+                    closeQuietly(pendingInput);
+                    closeQuietly(pendingOutput);
                     closeResourcesInternal(conn);
                     attempt.rejectOnce("Connection cancelled");
                     releaseAttemptIfOwned(conn, attempt);
@@ -409,7 +409,7 @@ public class BetaflightTcpPlugin extends Plugin {
             return;
         }
         call.setKeepAlive(true);
-        DisconnectSettlement settlement = new DisconnectSettlement() {
+        CallSettlement settlement = new CallSettlement() {
             @Override
             public void onResolved() {
                 if (!destroyed) {
@@ -445,7 +445,7 @@ public class BetaflightTcpPlugin extends Plugin {
      * Admits a disconnect call under {@code conn.admissionLock}, coalescing repeated calls
      * arriving during {@link ConnectionState#DISCONNECTING} onto the single in-flight cleanup.
      */
-    DisconnectAdmission admitDisconnect(Connection conn, DisconnectSettlement settlement) {
+    DisconnectAdmission admitDisconnect(Connection conn, CallSettlement settlement) {
         synchronized (conn.admissionLock) {
             if (conn.disconnectInProgress) {
                 if (settlement != null) {
@@ -467,7 +467,7 @@ public class BetaflightTcpPlugin extends Plugin {
     }
 
     void runDisconnectCleanup(Connection conn) {
-        List<DisconnectSettlement> waiters = Collections.emptyList();
+        List<CallSettlement> waiters = Collections.emptyList();
         Exception failure = null;
         try {
             waiters = disconnectConnection(conn);
@@ -493,8 +493,8 @@ public class BetaflightTcpPlugin extends Plugin {
         settleDisconnectWaiters(waiters, failure);
     }
 
-    private void settleDisconnectWaiters(List<DisconnectSettlement> waiters, Exception failure) {
-        for (DisconnectSettlement waiter : waiters) {
+    private void settleDisconnectWaiters(List<CallSettlement> waiters, Exception failure) {
+        for (CallSettlement waiter : waiters) {
             if (failure == null) {
                 waiter.onResolved();
             } else {
@@ -503,7 +503,7 @@ public class BetaflightTcpPlugin extends Plugin {
         }
     }
 
-    List<DisconnectSettlement> disconnectConnection(Connection conn) {
+    List<CallSettlement> disconnectConnection(Connection conn) {
         // Stop reader before closing the socket so an active read() exits quietly rather than
         // reporting a spurious error, and close outside socketLock to abort any blocking connect().
         conn.readerRunning = false;
@@ -528,7 +528,7 @@ public class BetaflightTcpPlugin extends Plugin {
                 if (conn.disconnectWaiters.isEmpty()) {
                     return Collections.emptyList();
                 }
-                List<DisconnectSettlement> waiters = new ArrayList<>(conn.disconnectWaiters);
+                List<CallSettlement> waiters = new ArrayList<>(conn.disconnectWaiters);
                 conn.disconnectWaiters.clear();
                 return waiters;
             }
@@ -608,10 +608,9 @@ public class BetaflightTcpPlugin extends Plugin {
                     if (read > 0) {
                         byte[] chunk = Arrays.copyOf(buf, read);
                         String b64 = Base64.encodeToString(chunk, Base64.NO_WRAP);
-                        JSObject payload = new JSObject();
-                        payload.put("link", conn.link);
-                        payload.put("data", b64);
-                        notifyListeners("dataReceived", payload);
+                        if (!deliverDataReceived(conn, input, b64)) {
+                            break;
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -623,6 +622,23 @@ public class BetaflightTcpPlugin extends Plugin {
         conn.readerThread.start();
     }
 
+    boolean deliverDataReceived(Connection conn, InputStream expectedInput, String base64Data) {
+        synchronized (conn.admissionLock) {
+            if (destroyed || conn.input != expectedInput) {
+                return false;
+            }
+            emitLinkEvent("dataReceived", conn.link, "data", base64Data);
+            return true;
+        }
+    }
+
+    void emitLinkEvent(String event, String link, String detailKey, String detailValue) {
+        JSObject payload = new JSObject();
+        payload.put("link", link);
+        payload.put(detailKey, detailValue);
+        notifyListeners(event, payload);
+    }
+
     boolean notifyDisconnectFromPeer(Connection conn, InputStream expectedInput) {
         conn.socketLock.lock();
         try {
@@ -630,10 +646,7 @@ public class BetaflightTcpPlugin extends Plugin {
                 return false;
             }
             Log.d(TAG, "[" + conn.link + "] Peer closed connection");
-            JSObject evt = new JSObject();
-            evt.put("link", conn.link);
-            evt.put("reason", "peer_closed");
-            teardownLocked(conn, "connectionClosed", evt);
+            teardownLocked(conn, "connectionClosed", "reason", "peer_closed");
             return true;
         } finally {
             conn.socketLock.unlock();
@@ -651,10 +664,11 @@ public class BetaflightTcpPlugin extends Plugin {
                 return false;
             }
             Log.e(TAG, "[" + conn.link + "] Reader thread error", error);
-            JSObject err = new JSObject();
-            err.put("link", conn.link);
-            err.put("error", error != null ? error.getMessage() : "unknown error");
-            teardownLocked(conn, "dataReceivedError", err);
+            teardownLocked(
+                    conn,
+                    "dataReceivedError",
+                    "error",
+                    error != null ? error.getMessage() : "unknown error");
             return true;
         } finally {
             conn.socketLock.unlock();
@@ -665,14 +679,14 @@ public class BetaflightTcpPlugin extends Plugin {
      * Closes the link. The caller holds {@code socketLock}. The event, if any, is sent before the
      * link accepts a new connect, so it cannot reach a replacement connection.
      */
-    private void teardownLocked(Connection conn, String event, JSObject detail) {
+    private void teardownLocked(Connection conn, String event, String detailKey, String detailValue) {
         synchronized (conn.admissionLock) {
             conn.state.set(ConnectionState.ERROR);
             conn.activeAttempt.set(null);
         }
         closeResourcesInternal(conn);
         if (event != null) {
-            notifyListeners(event, detail);
+            emitLinkEvent(event, conn.link, detailKey, detailValue);
         }
         synchronized (conn.admissionLock) {
             conn.state.set(conn.disconnectInProgress
@@ -701,7 +715,10 @@ public class BetaflightTcpPlugin extends Plugin {
     private void closeResourcesInternal(Connection conn) {
         stopReaderThread(conn);
         closeQuietly(conn.input);
-        conn.input = null;
+        // Under admissionLock, so a closed connection's bytes cannot reach its replacement.
+        synchronized (conn.admissionLock) {
+            conn.input = null;
+        }
         closeQuietly(conn.output);
         conn.output = null;
         closeQuietly(conn.socket);
@@ -719,20 +736,35 @@ public class BetaflightTcpPlugin extends Plugin {
         }
     }
 
-    private void handleCommunicationError(
-            Connection conn, OutputStream expectedOutput, Exception error, String message, PluginCall call) {
+    boolean handleSendError(Connection conn, OutputStream expectedOutput, Exception error) {
         conn.socketLock.lock();
         try {
-            if (conn.output == expectedOutput) {
-                teardownLocked(conn, null, null);
+            if (expectedOutput == null || conn.output != expectedOutput) {
+                return false;
             }
-            if (!destroyed) {
-                call.reject(message + ": " + (error != null ? error.getMessage() : "unknown error"));
+            // A local close clears readerRunning first and needs no event.
+            if (!destroyed && conn.readerRunning) {
+                teardownLocked(
+                        conn,
+                        "dataReceivedError",
+                        "error",
+                        error != null ? error.getMessage() : "unknown error");
+            } else {
+                teardownLocked(conn, null, null, null);
             }
-            Log.e(TAG, "[" + conn.link + "] " + message, error);
+            return true;
         } finally {
             conn.socketLock.unlock();
         }
+    }
+
+    private void handleCommunicationError(
+            Connection conn, OutputStream expectedOutput, Exception error, String message, PluginCall call) {
+        handleSendError(conn, expectedOutput, error);
+        if (!destroyed) {
+            call.reject(message + ": " + (error != null ? error.getMessage() : "unknown error"));
+        }
+        Log.e(TAG, "[" + conn.link + "] " + message, error);
     }
 
     private String truncateForLog(String data) {

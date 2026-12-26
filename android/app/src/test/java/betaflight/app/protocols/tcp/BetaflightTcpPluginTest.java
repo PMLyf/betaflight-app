@@ -299,7 +299,7 @@ public class BetaflightTcpPluginTest {
 
         BetaflightTcpPlugin.ConnectAttempt attempt = plugin.beginConnect(
                 conn,
-                new BetaflightTcpPlugin.ConnectSettlement() {
+                new BetaflightTcpPlugin.CallSettlement() {
                     @Override
                     public void onResolved() {
                         throw new AssertionError("Failed connect must not resolve");
@@ -353,7 +353,7 @@ public class BetaflightTcpPluginTest {
 
         BetaflightTcpPlugin.ConnectAttempt attemptA = plugin.beginConnect(
                 conn,
-                new BetaflightTcpPlugin.ConnectSettlement() {
+                new BetaflightTcpPlugin.CallSettlement() {
                     @Override
                     public void onResolved() {
                         events.add("A:resolved");
@@ -386,7 +386,7 @@ public class BetaflightTcpPluginTest {
             // Connect B starts and succeeds.
             BetaflightTcpPlugin.ConnectAttempt attemptB = plugin.beginConnect(
                     conn,
-                    new BetaflightTcpPlugin.ConnectSettlement() {
+                    new BetaflightTcpPlugin.CallSettlement() {
                         @Override
                         public void onResolved() {
                             events.add("B:resolved");
@@ -528,7 +528,7 @@ public class BetaflightTcpPluginTest {
 
         BetaflightTcpPlugin.ConnectAttempt attemptA = plugin.beginConnect(
                 conn,
-                new BetaflightTcpPlugin.ConnectSettlement() {
+                new BetaflightTcpPlugin.CallSettlement() {
                     @Override
                     public void onResolved() {
                         events.add("A:resolved");
@@ -555,7 +555,7 @@ public class BetaflightTcpPluginTest {
 
             BetaflightTcpPlugin.DisconnectAdmission first = plugin.admitDisconnect(
                     conn,
-                    new BetaflightTcpPlugin.DisconnectSettlement() {
+                    new BetaflightTcpPlugin.CallSettlement() {
                         @Override
                         public void onResolved() {
                             events.add("D1:resolved");
@@ -568,7 +568,7 @@ public class BetaflightTcpPluginTest {
                     });
             BetaflightTcpPlugin.DisconnectAdmission second = plugin.admitDisconnect(
                     conn,
-                    new BetaflightTcpPlugin.DisconnectSettlement() {
+                    new BetaflightTcpPlugin.CallSettlement() {
                         @Override
                         public void onResolved() {
                             events.add("D2:resolved");
@@ -598,7 +598,7 @@ public class BetaflightTcpPluginTest {
             // Reconnect B immediately after disconnect settles; no stale second worker exists to close it.
             BetaflightTcpPlugin.ConnectAttempt attemptB = plugin.beginConnect(
                     conn,
-                    new BetaflightTcpPlugin.ConnectSettlement() {
+                    new BetaflightTcpPlugin.CallSettlement() {
                         @Override
                         public void onResolved() {
                             events.add("B:resolved");
@@ -625,5 +625,186 @@ public class BetaflightTcpPluginTest {
             socketB.close();
             workerA.shutdownNow();
         }
+    }
+
+    @Test
+    public void staleReaderBytesDroppedAfterReplacementConnects() throws Exception {
+        BlockingSocket socketA = new BlockingSocket(false, true);
+        BlockingSocket socketB = new BlockingSocket(false, true);
+        socketA.releaseConnect.countDown();
+        socketB.releaseConnect.countDown();
+
+        AtomicInteger created = new AtomicInteger(0);
+        List<String> emitted = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch inFlightEmitEntered = new CountDownLatch(1);
+        CountDownLatch releaseInFlightEmit = new CountDownLatch(1);
+
+        BetaflightTcpPlugin plugin = new BetaflightTcpPlugin(
+                () -> created.getAndIncrement() == 0 ? socketA : socketB) {
+            @Override
+            void startReaderThreadLocked(Connection c) {
+                // Controlled directly by the test so reader scheduling is deterministic.
+            }
+
+            @Override
+            void emitLinkEvent(String event, String link, String detailKey, String detailValue) {
+                if ("in-flight-A".equals(detailValue)) {
+                    inFlightEmitEntered.countDown();
+                    try {
+                        releaseInFlightEmit.await(2, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                emitted.add(event + ":" + link + ":" + detailKey + "=" + detailValue);
+            }
+        };
+        BetaflightTcpPlugin.Connection conn = plugin.connectionFor("main");
+
+        // Open connection A and capture its input stream as reader A would.
+        BetaflightTcpPlugin.ConnectAttempt attemptA = plugin.beginConnect(conn, null);
+        assertNotNull(attemptA);
+        assertSame(socketA, plugin.openSocket(conn, attemptA, "127.0.0.1", 5761));
+        InputStream inputA = conn.input;
+        assertNotNull(inputA);
+
+        ExecutorService staleReader = Executors.newSingleThreadExecutor();
+        ExecutorService disconnectWorker = Executors.newSingleThreadExecutor();
+        try {
+            // Prove disconnect waits for an in-flight emit under admissionLock before clearing conn.input.
+            Future<Boolean> inFlightFuture = staleReader.submit(
+                    () -> plugin.deliverDataReceived(conn, inputA, "in-flight-A"));
+            assertTrue(inFlightEmitEntered.await(2, TimeUnit.SECONDS));
+
+            assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
+                    plugin.admitDisconnect(conn, null));
+            Future<?> disconnectFuture = disconnectWorker.submit(() -> plugin.runDisconnectCleanup(conn));
+            releaseInFlightEmit.countDown();
+
+            assertTrue(inFlightFuture.get(2, TimeUnit.SECONDS));
+            disconnectFuture.get(2, TimeUnit.SECONDS);
+            assertNull("Disconnect must clear conn.input under admissionLock", conn.input);
+
+            // Open replacement connection B on the same link.
+            BetaflightTcpPlugin.ConnectAttempt attemptB = plugin.beginConnect(conn, null);
+            assertNotNull(attemptB);
+            assertSame(socketB, plugin.openSocket(conn, attemptB, "127.0.0.1", 5761));
+            InputStream inputB = conn.input;
+            assertNotNull(inputB);
+
+            // Old reader A resumes after B connects; its buffered chunk must be dropped.
+            Future<Boolean> staleDeliver = staleReader.submit(
+                    () -> plugin.deliverDataReceived(conn, inputA, "stale-A"));
+            assertFalse("Stale reader must not deliver bytes after replacement connects",
+                    staleDeliver.get(2, TimeUnit.SECONDS));
+
+            // Active reader B continues delivering normally.
+            assertTrue(plugin.deliverDataReceived(conn, inputB, "fresh-B"));
+            assertEquals(
+                    List.of("dataReceived:main:data=in-flight-A", "dataReceived:main:data=fresh-B"),
+                    emitted);
+        } finally {
+            releaseInFlightEmit.countDown();
+            plugin.disconnectConnection(conn);
+            socketA.close();
+            socketB.close();
+            staleReader.shutdownNow();
+            disconnectWorker.shutdownNow();
+        }
+    }
+
+    @Test
+    public void failedSendNotifiesJavaScriptOnlyWhenLinkWasActive() {
+        List<String> emitted = Collections.synchronizedList(new ArrayList<>());
+        BetaflightTcpPlugin plugin = new BetaflightTcpPlugin() {
+            @Override
+            void emitLinkEvent(String event, String link, String detailKey, String detailValue) {
+                emitted.add(event + ":" + link + ":" + detailKey + "=" + detailValue);
+            }
+        };
+        BetaflightTcpPlugin.Connection conn = plugin.connectionFor("main");
+
+        // Case 1: Send fails while link is active; must emit dataReceivedError and close link.
+        BlockingSocket activeSocket = new BlockingSocket(false);
+        InputStream activeInput = new ByteArrayInputStream(new byte[0]);
+        OutputStream activeOutput = new ByteArrayOutputStream();
+        conn.socket = activeSocket;
+        conn.input = activeInput;
+        conn.output = activeOutput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+
+        assertTrue(plugin.handleSendError(conn, activeOutput, new IOException("Broken pipe")));
+        assertTrue("Failed send must close socket", activeSocket.isClosed());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+        assertEquals(List.of("dataReceivedError:main:error=Broken pipe"), emitted);
+
+        // If the reader subsequently hits EOF after send tore down the link, it must not re-emit.
+        assertFalse(plugin.notifyDisconnectFromPeer(conn, activeInput));
+        assertEquals(1, emitted.size());
+
+        // Case 2: Local disconnect already cleared readerRunning; send failure must stay quiet.
+        BlockingSocket closingSocket = new BlockingSocket(false);
+        OutputStream closingOutput = new ByteArrayOutputStream();
+        conn.socket = closingSocket;
+        conn.output = closingOutput;
+        conn.readerRunning = false;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.DISCONNECTING);
+
+        assertTrue(plugin.handleSendError(conn, closingOutput, new SocketException("Socket closed")));
+        assertTrue(closingSocket.isClosed());
+        assertEquals("Local close must not emit dataReceivedError", 1, emitted.size());
+
+        // Case 3: Stale output from an older connection must be ignored.
+        BlockingSocket replacementSocket = new BlockingSocket(false);
+        OutputStream replacementOutput = new ByteArrayOutputStream();
+        conn.socket = replacementSocket;
+        conn.output = replacementOutput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+
+        assertFalse(plugin.handleSendError(conn, activeOutput, new IOException("stale")));
+        assertFalse("Replacement socket must remain open", replacementSocket.isClosed());
+        assertEquals(1, emitted.size());
+    }
+
+    @Test
+    public void disconnectDuringStreamSetupCancelsConnect() throws Exception {
+        AtomicReference<Runnable> duringStreamSetup = new AtomicReference<>();
+        Socket socket = new Socket() {
+            @Override
+            public void connect(SocketAddress endpoint, int timeout) {
+                // The handshake succeeds immediately.
+            }
+
+            @Override
+            public void setSoTimeout(int timeout) {
+                // No-op for JVM unit test
+            }
+
+            @Override
+            public InputStream getInputStream() {
+                return new ByteArrayInputStream(new byte[0]);
+            }
+
+            @Override
+            public OutputStream getOutputStream() {
+                duringStreamSetup.get().run();
+                return new ByteArrayOutputStream();
+            }
+        };
+        BetaflightTcpPlugin plugin = new BetaflightTcpPlugin(() -> socket);
+        BetaflightTcpPlugin.Connection conn = plugin.connectionFor("main");
+        BetaflightTcpPlugin.ConnectAttempt attempt = plugin.beginConnect(conn, null);
+        assertNotNull(attempt);
+        duringStreamSetup.set(() -> plugin.admitDisconnect(conn, null));
+
+        assertNull("Cancelled connect must not succeed", plugin.openSocket(conn, attempt, "127.0.0.1", 5761));
+        assertTrue("Socket must be closed", socket.isClosed());
+        assertNull("Cancelled connect must not publish input stream", conn.input);
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTING, conn.state.get());
+
+        plugin.runDisconnectCleanup(conn);
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
     }
 }
