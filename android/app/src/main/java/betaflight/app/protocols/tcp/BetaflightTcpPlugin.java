@@ -680,12 +680,32 @@ public class BetaflightTcpPlugin extends Plugin {
      * link accepts a new connect, so it cannot reach a replacement connection.
      */
     private void teardownLocked(Connection conn, String event, String detailKey, String detailValue) {
+        teardownLocked(conn, event, detailKey, detailValue, false);
+    }
+
+    private void teardownLocked(
+            Connection conn,
+            String event,
+            String detailKey,
+            String detailValue,
+            boolean suppressIfDisconnecting) {
         synchronized (conn.admissionLock) {
             conn.state.set(ConnectionState.ERROR);
             conn.activeAttempt.set(null);
         }
         closeResourcesInternal(conn);
         if (event != null) {
+            if (suppressIfDisconnecting) {
+                synchronized (conn.admissionLock) {
+                    if (!destroyed && !conn.disconnectInProgress) {
+                        emitLinkEvent(event, conn.link, detailKey, detailValue);
+                    }
+                    conn.state.set(conn.disconnectInProgress
+                            ? ConnectionState.DISCONNECTING
+                            : ConnectionState.DISCONNECTED);
+                }
+                return;
+            }
             emitLinkEvent(event, conn.link, detailKey, detailValue);
         }
         synchronized (conn.admissionLock) {
@@ -755,9 +775,10 @@ public class BetaflightTcpPlugin extends Plugin {
                         conn,
                         "dataReceivedError",
                         "error",
-                        error != null ? error.getMessage() : "unknown error");
+                        error != null ? error.getMessage() : "unknown error",
+                        true);
             } else {
-                teardownLocked(conn, null, null, null);
+                teardownLocked(conn, null, null, null, false);
             }
             return true;
         } finally {

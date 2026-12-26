@@ -810,6 +810,44 @@ public class BetaflightTcpPluginTest {
     }
 
     @Test
+    public void sendErrorSuppressesEventWhenDisconnectAdmittedDuringTeardown() {
+        List<String> emitted = Collections.synchronizedList(new ArrayList<>());
+        BetaflightTcpPlugin plugin = new BetaflightTcpPlugin() {
+            @Override
+            void emitLinkEvent(String event, String link, String detailKey, String detailValue) {
+                emitted.add(event + ":" + link + ":" + detailKey + "=" + detailValue);
+            }
+        };
+        BetaflightTcpPlugin.Connection conn = plugin.connectionFor("main");
+        AtomicReference<BetaflightTcpPlugin.DisconnectAdmission> admission = new AtomicReference<>();
+
+        BlockingSocket socket = new BlockingSocket(false);
+        InputStream input = new ByteArrayInputStream(new byte[0]) {
+            @Override
+            public void close() throws IOException {
+                admission.set(plugin.admitDisconnect(conn, null));
+                super.close();
+            }
+        };
+        OutputStream output = new ByteArrayOutputStream();
+        conn.socket = socket;
+        conn.input = input;
+        conn.output = output;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+
+        assertTrue(plugin.handleSendError(conn, output, new SocketException("Socket closed")));
+        assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP, admission.get());
+        assertTrue(socket.isClosed());
+        assertTrue("Disconnect admitted during send-error teardown must suppress dataReceivedError",
+                emitted.isEmpty());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTING, conn.state.get());
+
+        plugin.runDisconnectCleanup(conn);
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+    }
+
+    @Test
     public void disconnectDuringStreamSetupCancelsConnect() throws Exception {
         AtomicReference<Runnable> duringStreamSetup = new AtomicReference<>();
         Socket socket = new Socket() {
