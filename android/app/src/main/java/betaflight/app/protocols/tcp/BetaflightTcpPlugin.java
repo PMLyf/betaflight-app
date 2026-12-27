@@ -602,7 +602,9 @@ public class BetaflightTcpPlugin extends Plugin {
                         && conn.state.get() == ConnectionState.CONNECTED) {
                     int read = input.read(buf);
                     if (read == -1) {
-                        notifyDisconnectFromPeer(conn, input);
+                        if (notifyDisconnectFromPeer(conn, input)) {
+                            Log.d(TAG, "[" + conn.link + "] Peer closed connection");
+                        }
                         break;
                     }
                     if (read > 0) {
@@ -614,7 +616,9 @@ public class BetaflightTcpPlugin extends Plugin {
                     }
                 }
             } catch (Exception e) {
-                handleReaderError(conn, input, e);
+                if (handleReaderError(conn, input, e)) {
+                    Log.e(TAG, "[" + conn.link + "] Reader thread error", e);
+                }
             } finally {
                 Log.d(TAG, "[" + conn.link + "] Reader thread stopped");
             }
@@ -645,7 +649,6 @@ public class BetaflightTcpPlugin extends Plugin {
             if (destroyed || conn.input != expectedInput) {
                 return false;
             }
-            Log.d(TAG, "[" + conn.link + "] Peer closed connection");
             teardownLocked(conn, "connectionClosed", "reason", "peer_closed");
             return true;
         } finally {
@@ -663,7 +666,6 @@ public class BetaflightTcpPlugin extends Plugin {
             if (destroyed || !conn.readerRunning || conn.input != expectedInput) {
                 return false;
             }
-            Log.e(TAG, "[" + conn.link + "] Reader thread error", error);
             teardownLocked(
                     conn,
                     "dataReceivedError",
@@ -676,39 +678,20 @@ public class BetaflightTcpPlugin extends Plugin {
     }
 
     /**
-     * Closes the link. The caller holds {@code socketLock}. The event, if any, is sent before the
-     * link accepts a new connect, so it cannot reach a replacement connection.
+     * Closes the link. The caller holds {@code socketLock}. The event, if any, is sent under
+     * {@code admissionLock} before the link accepts a new connect, and is suppressed if the plugin
+     * was destroyed or a local disconnect has been admitted.
      */
     private void teardownLocked(Connection conn, String event, String detailKey, String detailValue) {
-        teardownLocked(conn, event, detailKey, detailValue, false);
-    }
-
-    private void teardownLocked(
-            Connection conn,
-            String event,
-            String detailKey,
-            String detailValue,
-            boolean suppressIfDisconnecting) {
         synchronized (conn.admissionLock) {
             conn.state.set(ConnectionState.ERROR);
             conn.activeAttempt.set(null);
         }
         closeResourcesInternal(conn);
-        if (event != null) {
-            if (suppressIfDisconnecting) {
-                synchronized (conn.admissionLock) {
-                    if (!destroyed && !conn.disconnectInProgress) {
-                        emitLinkEvent(event, conn.link, detailKey, detailValue);
-                    }
-                    conn.state.set(conn.disconnectInProgress
-                            ? ConnectionState.DISCONNECTING
-                            : ConnectionState.DISCONNECTED);
-                }
-                return;
-            }
-            emitLinkEvent(event, conn.link, detailKey, detailValue);
-        }
         synchronized (conn.admissionLock) {
+            if (event != null && !destroyed && !conn.disconnectInProgress) {
+                emitLinkEvent(event, conn.link, detailKey, detailValue);
+            }
             conn.state.set(conn.disconnectInProgress
                     ? ConnectionState.DISCONNECTING
                     : ConnectionState.DISCONNECTED);
@@ -775,10 +758,9 @@ public class BetaflightTcpPlugin extends Plugin {
                         conn,
                         "dataReceivedError",
                         "error",
-                        error != null ? error.getMessage() : "unknown error",
-                        true);
+                        error != null ? error.getMessage() : "unknown error");
             } else {
-                teardownLocked(conn, null, null, null, false);
+                teardownLocked(conn, null, null, null);
             }
             return true;
         } finally {

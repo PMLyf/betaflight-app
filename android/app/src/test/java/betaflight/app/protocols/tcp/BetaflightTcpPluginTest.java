@@ -848,6 +848,67 @@ public class BetaflightTcpPluginTest {
     }
 
     @Test
+    public void peerCloseAndReaderErrorStayQuietAfterDisconnectAdmitted() {
+        List<String> emitted = Collections.synchronizedList(new ArrayList<>());
+        BetaflightTcpPlugin plugin = new BetaflightTcpPlugin() {
+            @Override
+            void emitLinkEvent(String event, String link, String detailKey, String detailValue) {
+                emitted.add(event + ":" + link + ":" + detailKey + "=" + detailValue);
+            }
+        };
+        BetaflightTcpPlugin.Connection conn = plugin.connectionFor("main");
+
+        // Genuine peer EOF before local disconnect admission must still emit connectionClosed.
+        BlockingSocket genuineSocket = new BlockingSocket(false);
+        InputStream genuineInput = new ByteArrayInputStream(new byte[0]);
+        conn.socket = genuineSocket;
+        conn.input = genuineInput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+
+        assertTrue(plugin.notifyDisconnectFromPeer(conn, genuineInput));
+        assertTrue(genuineSocket.isClosed());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+        assertEquals(List.of("connectionClosed:main:reason=peer_closed"), emitted);
+
+        // Peer EOF after disconnect admission (before disconnectConnection takes socketLock) stays quiet.
+        BlockingSocket eofSocket = new BlockingSocket(false);
+        InputStream eofInput = new ByteArrayInputStream(new byte[0]);
+        conn.socket = eofSocket;
+        conn.input = eofInput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+        assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
+                plugin.admitDisconnect(conn, null));
+
+        assertTrue(plugin.notifyDisconnectFromPeer(conn, eofInput));
+        assertTrue(eofSocket.isClosed());
+        assertEquals("Peer EOF after disconnect admission must not emit connectionClosed",
+                1, emitted.size());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTING, conn.state.get());
+        plugin.runDisconnectCleanup(conn);
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+
+        // Reader error after disconnect admission (before cleanup clears readerRunning) also stays quiet.
+        BlockingSocket errSocket = new BlockingSocket(false);
+        InputStream errInput = new ByteArrayInputStream(new byte[0]);
+        conn.socket = errSocket;
+        conn.input = errInput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+        assertEquals(BetaflightTcpPlugin.DisconnectAdmission.STARTED_CLEANUP,
+                plugin.admitDisconnect(conn, null));
+
+        assertTrue(plugin.handleReaderError(conn, errInput, new SocketException("Socket closed")));
+        assertTrue(errSocket.isClosed());
+        assertEquals("Reader error after disconnect admission must not emit dataReceivedError",
+                1, emitted.size());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTING, conn.state.get());
+        plugin.runDisconnectCleanup(conn);
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+    }
+
+    @Test
     public void disconnectDuringStreamSetupCancelsConnect() throws Exception {
         AtomicReference<Runnable> duringStreamSetup = new AtomicReference<>();
         Socket socket = new Socket() {
