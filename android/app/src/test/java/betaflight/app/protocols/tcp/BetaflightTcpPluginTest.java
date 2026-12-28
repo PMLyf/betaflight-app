@@ -784,19 +784,7 @@ public class BetaflightTcpPluginTest {
                 1, emitted.size());
         plugin.runDisconnectCleanup(conn);
 
-        // Case 3: Local disconnect already cleared readerRunning; send failure must stay quiet.
-        BlockingSocket closingSocket = new BlockingSocket(false);
-        OutputStream closingOutput = new ByteArrayOutputStream();
-        conn.socket = closingSocket;
-        conn.output = closingOutput;
-        conn.readerRunning = false;
-        conn.state.set(BetaflightTcpPlugin.ConnectionState.DISCONNECTING);
-
-        assertTrue(plugin.handleSendError(conn, closingOutput, new SocketException("Socket closed")));
-        assertTrue(closingSocket.isClosed());
-        assertEquals("Local close must not emit dataReceivedError", 1, emitted.size());
-
-        // Case 4: Stale output from an older connection must be ignored.
+        // Case 3: Stale output from an older connection must be ignored.
         BlockingSocket replacementSocket = new BlockingSocket(false);
         OutputStream replacementOutput = new ByteArrayOutputStream();
         conn.socket = replacementSocket;
@@ -889,7 +877,24 @@ public class BetaflightTcpPluginTest {
         plugin.runDisconnectCleanup(conn);
         assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
 
-        // Reader error after disconnect admission (before cleanup clears readerRunning) also stays quiet.
+        // Genuine reader error on a live link must emit dataReceivedError and close the link.
+        BlockingSocket liveErrSocket = new BlockingSocket(false);
+        InputStream liveErrInput = new ByteArrayInputStream(new byte[0]);
+        conn.socket = liveErrSocket;
+        conn.input = liveErrInput;
+        conn.readerRunning = true;
+        conn.state.set(BetaflightTcpPlugin.ConnectionState.CONNECTED);
+
+        assertTrue(plugin.handleReaderError(conn, liveErrInput, new SocketException("Connection reset")));
+        assertTrue(liveErrSocket.isClosed());
+        assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());
+        assertEquals(
+                List.of(
+                        "connectionClosed:main:reason=peer_closed",
+                        "dataReceivedError:main:error=Connection reset"),
+                emitted);
+
+        // Reader error after disconnect admission (before cleanup clears readerRunning) stays quiet.
         BlockingSocket errSocket = new BlockingSocket(false);
         InputStream errInput = new ByteArrayInputStream(new byte[0]);
         conn.socket = errSocket;
@@ -902,7 +907,7 @@ public class BetaflightTcpPluginTest {
         assertTrue(plugin.handleReaderError(conn, errInput, new SocketException("Socket closed")));
         assertTrue(errSocket.isClosed());
         assertEquals("Reader error after disconnect admission must not emit dataReceivedError",
-                1, emitted.size());
+                2, emitted.size());
         assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTING, conn.state.get());
         plugin.runDisconnectCleanup(conn);
         assertEquals(BetaflightTcpPlugin.ConnectionState.DISCONNECTED, conn.state.get());

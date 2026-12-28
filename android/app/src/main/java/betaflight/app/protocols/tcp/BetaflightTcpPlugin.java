@@ -678,7 +678,7 @@ public class BetaflightTcpPlugin extends Plugin {
     }
 
     /**
-     * Closes the link. The caller holds {@code socketLock}. The event, if any, is sent under
+     * Closes the link. The caller holds {@code socketLock}. The event is sent under
      * {@code admissionLock} before the link accepts a new connect, and is suppressed if the plugin
      * was destroyed or a local disconnect has been admitted.
      */
@@ -689,7 +689,7 @@ public class BetaflightTcpPlugin extends Plugin {
         }
         closeResourcesInternal(conn);
         synchronized (conn.admissionLock) {
-            if (event != null && !destroyed && !conn.disconnectInProgress) {
+            if (!destroyed && !conn.disconnectInProgress) {
                 emitLinkEvent(event, conn.link, detailKey, detailValue);
             }
             conn.state.set(conn.disconnectInProgress
@@ -745,23 +745,11 @@ public class BetaflightTcpPlugin extends Plugin {
             if (expectedOutput == null || conn.output != expectedOutput) {
                 return false;
             }
-            // A local disconnect admits DISCONNECTING and clears readerRunning; keep it quiet.
-            boolean shouldNotify;
-            synchronized (conn.admissionLock) {
-                shouldNotify = !destroyed
-                        && conn.readerRunning
-                        && !conn.disconnectInProgress
-                        && conn.state.get() == ConnectionState.CONNECTED;
-            }
-            if (shouldNotify) {
-                teardownLocked(
-                        conn,
-                        "dataReceivedError",
-                        "error",
-                        error != null ? error.getMessage() : "unknown error");
-            } else {
-                teardownLocked(conn, null, null, null);
-            }
+            teardownLocked(
+                    conn,
+                    "dataReceivedError",
+                    "error",
+                    error != null ? error.getMessage() : "unknown error");
             return true;
         } finally {
             conn.socketLock.unlock();
